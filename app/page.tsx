@@ -51,6 +51,17 @@ type Order = {
 
 type PublicOrder = Pick<Order, "code" | "customerName" | "brand" | "model" | "status" | "updatedAt" | "createdAt"> & { ownerUid: string };
 
+type WorkshopProfile = {
+  name: string;
+  whatsapp: string;
+  address: string;
+  logoUrl?: string;
+  ownerEmail: string;
+  plan: "trial" | "active" | "paused";
+  createdAt: number;
+  trialEndsAt: number;
+};
+
 const demoOrders: Order[] = [
   { id: "demo-1", code: "TL-4821", customerName: "Martín Acosta", phone: "11 5555 0182", brand: "Samsung", model: "Galaxy A54", issue: "No enciende después de una caída", notes: "Tiene marca previa en esquina inferior.", status: "Diagnosticando", estimate: 0, createdAt: Date.now() - 7200000, updatedAt: Date.now() - 1800000 },
   { id: "demo-2", code: "TL-4818", customerName: "Lucía Molina", phone: "11 5555 7731", brand: "Apple", model: "iPhone 12", issue: "Cambio de batería", notes: "Salud de batería al 71%.", status: "Esperando aprobación", estimate: 68000, createdAt: Date.now() - 86400000, updatedAt: Date.now() - 3600000 },
@@ -83,6 +94,9 @@ export default function Home() {
   const [toast, setToast] = useState("");
   const [publicOrder, setPublicOrder] = useState<PublicOrder | null | undefined>(undefined);
   const [trackingCode, setTrackingCode] = useState("");
+  const [locationReady, setLocationReady] = useState(false);
+  const [showLanding, setShowLanding] = useState(false);
+  const [profile, setProfile] = useState<WorkshopProfile | null | undefined>(undefined);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = (message: string) => {
@@ -99,11 +113,24 @@ export default function Home() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const code = params.get("seguimiento");
+    if (params.get("registro") === "1") setAuthMode("register");
+    setShowLanding(!code && !params.has("app"));
+    setLocationReady(true);
     if (!code) return;
     setTrackingCode(code.toUpperCase());
     const publicRef = ref(db, `publicOrders/${code.toUpperCase()}`);
     return onValue(publicRef, (snapshot) => setPublicOrder(snapshot.exists() ? snapshot.val() : null), () => setPublicOrder(null));
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setProfile(null);
+      return;
+    }
+    return onValue(ref(db, `workshops/${user.uid}/profile`), (snapshot) => {
+      setProfile(snapshot.exists() ? snapshot.val() : null);
+    });
+  }, [user]);
 
   useEffect(() => {
     if (!user) {
@@ -202,6 +229,39 @@ export default function Home() {
     notify(`${order.code}: ${status}`);
   }
 
+  async function saveProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!user) return;
+    setBusy(true);
+    const form = new FormData(event.currentTarget);
+    try {
+      const logo = form.get("logo");
+      let logoUrl = "";
+      if (logo instanceof File && logo.size > 0) {
+        const logoRef = storageRef(storage, `workshops/${user.uid}/profile/logo-${Date.now()}-${logo.name}`);
+        await uploadBytes(logoRef, logo);
+        logoUrl = await getDownloadURL(logoRef);
+      }
+      const now = Date.now();
+      const nextProfile: WorkshopProfile = {
+        name: String(form.get("name")),
+        whatsapp: String(form.get("whatsapp")),
+        address: String(form.get("address")),
+        logoUrl,
+        ownerEmail: user.email || "",
+        plan: "trial",
+        createdAt: now,
+        trialEndsAt: now + 14 * 24 * 60 * 60 * 1000,
+      };
+      await set(ref(db, `workshops/${user.uid}/profile`), nextProfile);
+      notify("Tu taller quedó configurado");
+    } catch {
+      notify("No pudimos guardar el perfil. Revisá Storage e intentá de nuevo.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function shareOrder(order: Order) {
     const url = `${window.location.origin}/?seguimiento=${order.code}`;
     const message = `Hola ${order.customerName.split(" ")[0]}, podés seguir la reparación de tu ${order.brand} ${order.model} acá: ${url}`;
@@ -210,7 +270,13 @@ export default function Home() {
 
   if (trackingCode) return <TrackingPage code={trackingCode} order={publicOrder} />;
 
-  if (!authReady) return <div className="loading-screen"><span className="brand-mark">TL</span><p>Preparando tu taller…</p></div>;
+  if (!authReady || !locationReady) return <div className="loading-screen"><span className="brand-mark">TL</span><p>Preparando tu taller…</p></div>;
+
+  if (showLanding) return <LandingPage />;
+
+  if (user && profile === undefined) return <div className="loading-screen"><span className="brand-mark">TL</span><p>Cargando tu taller…</p></div>;
+
+  if (user && profile === null) return <Onboarding user={user} busy={busy} onSubmit={saveProfile} />;
 
   return (
     <div className="app-shell">
@@ -223,7 +289,7 @@ export default function Home() {
         </nav>
         <div className="side-bottom">
           <div className="plan-card"><span>PRUEBA</span><strong>Plan Profesional</strong><p>Todo habilitado durante 14 días.</p><div><i /></div></div>
-          {user ? <button className="account" onClick={() => signOut(auth)}><span>{user.email?.slice(0, 1).toUpperCase()}</span><span><strong>{user.email?.split("@")[0]}</strong><small>Cerrar sesión</small></span></button> : <button className="account" onClick={() => setView("inicio")}><span>?</span><span><strong>Modo demostración</strong><small>Ingresar al taller</small></span></button>}
+          {user ? <button className="account" onClick={() => signOut(auth)}><span>{profile?.logoUrl ? <img src={profile.logoUrl} alt=""/> : profile?.name.slice(0, 1).toUpperCase()}</span><span><strong>{profile?.name || user.email?.split("@")[0]}</strong><small>Cerrar sesión</small></span></button> : <button className="account" onClick={() => setView("inicio")}><span>?</span><span><strong>Modo demostración</strong><small>Ingresar al taller</small></span></button>}
         </div>
       </aside>
 
@@ -239,6 +305,34 @@ export default function Home() {
       {toast && <div className="toast" role="status">✓ {toast}</div>}
     </div>
   );
+}
+
+function LandingPage() {
+  return <div className="landing">
+    <header className="landing-nav"><a className="landing-brand" href="/"><span className="brand-mark">TL</span><span>TallerListo</span></a><nav><a href="#como-funciona">Cómo funciona</a><a href="#beneficios">Beneficios</a><a href="#precio">Precio</a></nav><div><a className="nav-login" href="/?app=1">Ingresar</a><a className="nav-cta" href="/?app=1&registro=1">Probar gratis</a></div></header>
+
+    <main>
+      <section className="landing-hero"><div className="hero-copy"><span className="landing-kicker"><i/> HECHO PARA TALLERES DE CELULARES</span><h1>Menos mensajes.<br/><em>Más reparaciones.</em></h1><p>Recibí equipos con fotos, ordená cada trabajo y mantené informado al cliente sin responder cien veces “¿ya está?”.</p><div className="hero-actions"><a className="landing-primary" href="/?app=1&registro=1">Probar gratis 14 días <span>→</span></a><a className="landing-secondary" href="/?app=1">Ver demostración</a></div><small>Sin tarjeta · Configuración en 2 minutos</small></div>
+        <div className="product-scene" aria-label="Vista previa del sistema"><div className="scene-glow"/><div className="scene-window"><div className="scene-top"><span/><span/><span/><b>TallerListo</b></div><div className="scene-body"><aside><strong>TL</strong><i/><i/><i/></aside><div className="scene-content"><small>HOY EN EL TALLER</small><h3>Todo bajo control.</h3><div className="scene-stats"><div><span>ACTIVOS</span><b>12</b></div><div><span>LISTOS</span><b>4</b></div><div><span>APROBACIÓN</span><b>2</b></div></div><div className="scene-table"><p><i>S</i><span><b>Samsung Galaxy A54</b><small>Martín · TL-4821</small></span><em>Diagnosticando</em></p><p><i>A</i><span><b>iPhone 12</b><small>Lucía · TL-4818</small></span><em>Esperando aprobación</em></p><p><i>M</i><span><b>Moto G52</b><small>Diego · TL-4815</small></span><em>Listo para retirar</em></p></div></div></div></div><div className="scene-float"><span>✓</span><div><small>CLIENTE INFORMADO</small><strong>Seguimiento enviado</strong></div></div></div>
+      </section>
+
+      <section className="proof-strip"><p>Un ingreso claro evita discusiones después</p><div><span>◉ Fotos de recepción</span><span>✓ Estados claros</span><span>↗ Seguimiento por WhatsApp</span><span>▣ Historial ordenado</span></div></section>
+
+      <section className="steps" id="como-funciona"><div className="section-intro"><span className="landing-kicker">ASÍ DE SIMPLE</span><h2>Del mostrador al cliente<br/>en menos de un minuto.</h2></div><div className="step-grid"><article><span>01</span><div className="step-icon">◎</div><h3>Recibí y documentá</h3><p>Cargá cliente, equipo, problema y fotos del estado en que ingresó.</p></article><article><span>02</span><div className="step-icon">▤</div><h3>Actualizá el trabajo</h3><p>Mové la reparación por estados y sabé qué necesita atención.</p></article><article><span>03</span><div className="step-icon">↗</div><h3>Informá sin esfuerzo</h3><p>El cliente consulta su enlace y recibe novedades por WhatsApp.</p></article></div></section>
+
+      <section className="benefits" id="beneficios"><div className="benefit-card dark"><span className="landing-kicker">PARA EL TALLER</span><h2>Tu trabajo se ve tan profesional como realmente es.</h2><ul><li><span>✓</span> Menos interrupciones por WhatsApp</li><li><span>✓</span> Evidencia ante reclamos por daños</li><li><span>✓</span> Presupuestos y estados en un lugar</li><li><span>✓</span> Una experiencia que genera confianza</li></ul></div><div className="benefit-card client-card"><div className="phone-card"><span>ORDEN TL-4821</span><h3>Hola, Martín.</h3><p>Tu Samsung Galaxy A54 está en buenas manos.</p><div><i>✓</i><span><small>ESTADO ACTUAL</small><strong>En reparación</strong></span></div></div><span className="landing-kicker">PARA TU CLIENTE</span><h3>Claridad sin instalar nada.</h3><p>Abre un enlace privado desde el teléfono y sabe exactamente en qué etapa está su reparación.</p></div></section>
+
+      <section className="pricing" id="precio"><div><span className="landing-kicker">PRECIO SIMPLE</span><h2>Probalo en tu taller.<br/>Decidí después.</h2><p>Catorce días para usar todas las funciones con trabajos reales.</p></div><article><span className="price-label">PLAN PROFESIONAL</span><div className="price"><b>USD 9</b><small>/ mes</small></div><ul><li>✓ Órdenes ilimitadas</li><li>✓ Fotos e historial</li><li>✓ Seguimiento para clientes</li><li>✓ Envío por WhatsApp</li></ul><a href="/?app=1&registro=1">Empezar prueba gratis →</a><small>Sin tarjeta. Cancelás cuando quieras.</small></article></section>
+
+      <section className="final-cta"><span className="landing-kicker">TU TALLER, MÁS CLARO</span><h2>La próxima reparación puede empezar ordenada.</h2><p>Creá tu cuenta y recibí tu primer equipo en menos de dos minutos.</p><a href="/?app=1&registro=1">Probar TallerListo gratis →</a></section>
+    </main>
+    <footer className="landing-footer"><a className="landing-brand" href="/"><span className="brand-mark">TL</span><span>TallerListo</span></a><p>Gestión simple para talleres de reparación.</p><span>© {new Date().getFullYear()} TallerListo</span></footer>
+  </div>;
+}
+
+function Onboarding({ user, busy, onSubmit }: { user: User; busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+  const [logoName, setLogoName] = useState("");
+  return <main className="onboarding"><header><a className="landing-brand" href="/"><span className="brand-mark">TL</span><span>TallerListo</span></a><button onClick={() => signOut(auth)}>Salir</button></header><div className="onboarding-layout"><section className="onboarding-copy"><span className="landing-kicker"><i/> ÚLTIMO PASO</span><h1>Hagamos que se sienta como <em>tu taller.</em></h1><p>Estos datos identifican tus órdenes y preparan la experiencia que verán tus clientes.</p><div className="trial-note"><span>14</span><p><strong>días de prueba incluidos</strong><br/>Todas las funciones, sin tarjeta.</p></div></section><form className="onboarding-form" onSubmit={onSubmit}><div className="form-progress"><span>PASO 1 DE 1</span><i/></div><h2>Configurá tu taller</h2><p>Podrás cambiar estos datos más adelante.</p><label><span>Nombre del taller *</span><input name="name" required autoFocus placeholder="Ej. Central Phone"/></label><label><span>WhatsApp del taller *</span><input name="whatsapp" required inputMode="tel" placeholder="Ej. 11 2345 6789"/></label><label><span>Dirección</span><input name="address" placeholder="Ej. Av. Rivadavia 1234, CABA"/></label><label className="logo-field"><span>Logo <small>opcional</small></span><input name="logo" type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setLogoName(e.target.files?.[0]?.name || "")}/><div><b>{logoName ? "✓" : "+"}</b><span><strong>{logoName || "Subí el logo del taller"}</strong><small>PNG, JPG o WEBP</small></span></div></label><div className="account-email"><span>Cuenta propietaria</span><strong>{user.email}</strong></div><button className="landing-primary" disabled={busy}>{busy ? "Preparando tu taller…" : "Entrar a mi taller →"}</button><small className="legal-note">Al continuar aceptás usar TallerListo para la gestión legítima de tu negocio.</small></form></div></main>;
 }
 
 function Dashboard({ orders, user, onNew, onOrders, onStatus, onShare, authMode, setAuthMode, handleAuth, authError, busy }: { orders: Order[]; user: User | null; onNew: () => void; onOrders: () => void; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void; authMode: "login" | "register"; setAuthMode: (m: "login" | "register") => void; handleAuth: (e: FormEvent<HTMLFormElement>) => void; authError: string; busy: boolean }) {
