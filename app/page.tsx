@@ -1,0 +1,272 @@
+"use client";
+
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { initializeApp, getApps } from "firebase/app";
+import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  type User,
+} from "firebase/auth";
+import { getDatabase, onValue, push, ref, set, update } from "firebase/database";
+import { getDownloadURL, getStorage, ref as storageRef, uploadBytes } from "firebase/storage";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyB3BHHh94t_WmyUHFvzIlmfRUW3tHq2XC0",
+  authDomain: "project-2be81f90-7132-4b3f-ac0.firebaseapp.com",
+  databaseURL: "https://project-2be81f90-7132-4b3f-ac0-default-rtdb.firebaseio.com",
+  projectId: "project-2be81f90-7132-4b3f-ac0",
+  storageBucket: "project-2be81f90-7132-4b3f-ac0.firebasestorage.app",
+  messagingSenderId: "602477706615",
+  appId: "1:602477706615:web:2247a85babee7a3f2e7572",
+  measurementId: "G-6DVFNCLNTR",
+};
+
+const app = getApps()[0] ?? initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getDatabase(app);
+const storage = getStorage(app);
+
+const statuses = ["Recibido", "Diagnosticando", "Esperando aprobación", "En reparación", "Listo para retirar", "Entregado"] as const;
+type Status = (typeof statuses)[number];
+type View = "inicio" | "ordenes" | "nueva";
+
+type Order = {
+  id: string;
+  code: string;
+  customerName: string;
+  phone: string;
+  brand: string;
+  model: string;
+  issue: string;
+  notes: string;
+  status: Status;
+  estimate: number;
+  createdAt: number;
+  updatedAt: number;
+  photoUrls?: string[];
+};
+
+type PublicOrder = Pick<Order, "code" | "customerName" | "brand" | "model" | "status" | "updatedAt" | "createdAt"> & { ownerUid: string };
+
+const demoOrders: Order[] = [
+  { id: "demo-1", code: "TL-4821", customerName: "Martín Acosta", phone: "11 5555 0182", brand: "Samsung", model: "Galaxy A54", issue: "No enciende después de una caída", notes: "Tiene marca previa en esquina inferior.", status: "Diagnosticando", estimate: 0, createdAt: Date.now() - 7200000, updatedAt: Date.now() - 1800000 },
+  { id: "demo-2", code: "TL-4818", customerName: "Lucía Molina", phone: "11 5555 7731", brand: "Apple", model: "iPhone 12", issue: "Cambio de batería", notes: "Salud de batería al 71%.", status: "Esperando aprobación", estimate: 68000, createdAt: Date.now() - 86400000, updatedAt: Date.now() - 3600000 },
+  { id: "demo-3", code: "TL-4815", customerName: "Diego Núñez", phone: "11 5555 3406", brand: "Motorola", model: "Moto G52", issue: "Módulo de pantalla roto", notes: "Equipo funcional, táctil sin respuesta.", status: "Listo para retirar", estimate: 92000, createdAt: Date.now() - 172800000, updatedAt: Date.now() - 7200000 },
+];
+
+function makeCode() {
+  return `TL-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+function money(value: number) {
+  return new Intl.NumberFormat("es-AR", { style: "currency", currency: "ARS", maximumFractionDigits: 0 }).format(value);
+}
+
+function relativeDate(timestamp: number) {
+  const hours = Math.max(1, Math.round((Date.now() - timestamp) / 3600000));
+  if (hours < 24) return `hace ${hours} h`;
+  return `hace ${Math.round(hours / 24)} d`;
+}
+
+export default function Home() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [orders, setOrders] = useState<Order[]>(demoOrders);
+  const [view, setView] = useState<View>("inicio");
+  const [query, setQuery] = useState("");
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authError, setAuthError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState("");
+  const [publicOrder, setPublicOrder] = useState<PublicOrder | null | undefined>(undefined);
+  const [trackingCode, setTrackingCode] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const notify = (message: string) => {
+    setToast(message);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 3200);
+  };
+
+  useEffect(() => onAuthStateChanged(auth, (nextUser) => {
+    setUser(nextUser);
+    setAuthReady(true);
+  }), []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("seguimiento");
+    if (!code) return;
+    setTrackingCode(code.toUpperCase());
+    const publicRef = ref(db, `publicOrders/${code.toUpperCase()}`);
+    return onValue(publicRef, (snapshot) => setPublicOrder(snapshot.exists() ? snapshot.val() : null), () => setPublicOrder(null));
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setOrders(demoOrders);
+      return;
+    }
+    return onValue(ref(db, `workshops/${user.uid}/orders`), (snapshot) => {
+      const data = snapshot.val() as Record<string, Omit<Order, "id">> | null;
+      const next = data ? Object.entries(data).map(([id, value]) => ({ ...value, id })).sort((a, b) => b.createdAt - a.createdAt) : [];
+      setOrders(next);
+    });
+  }, [user]);
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return orders;
+    return orders.filter((order) => `${order.customerName} ${order.brand} ${order.model} ${order.code}`.toLowerCase().includes(needle));
+  }, [orders, query]);
+
+  async function handleAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const email = String(form.get("email") || "");
+    const password = String(form.get("password") || "");
+    setBusy(true);
+    setAuthError("");
+    try {
+      if (authMode === "register") await createUserWithEmailAndPassword(auth, email, password);
+      else await signInWithEmailAndPassword(auth, email, password);
+      notify(authMode === "register" ? "Tu taller ya está listo" : "Sesión iniciada");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "No pudimos ingresar";
+      setAuthError(message.includes("auth/invalid-credential") ? "Correo o contraseña incorrectos." : message.includes("auth/email-already-in-use") ? "Ese correo ya está registrado." : message.includes("auth/weak-password") ? "Usá una contraseña de al menos 6 caracteres." : "No pudimos completar el ingreso. Revisá que Email/Password esté habilitado en Firebase.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createOrder(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!user) {
+      notify("Creá una cuenta para guardar órdenes reales");
+      setView("inicio");
+      return;
+    }
+    setBusy(true);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    const code = makeCode();
+    const orderRef = push(ref(db, `workshops/${user.uid}/orders`));
+    const id = orderRef.key!;
+    const files = form.getAll("photos").filter((item): item is File => item instanceof File && item.size > 0).slice(0, 4);
+    try {
+      const photoUrls = await Promise.all(files.map(async (file, index) => {
+        const fileRef = storageRef(storage, `workshops/${user.uid}/orders/${id}/${Date.now()}-${index}-${file.name}`);
+        await uploadBytes(fileRef, file);
+        return getDownloadURL(fileRef);
+      }));
+      const now = Date.now();
+      const order: Omit<Order, "id"> = {
+        code,
+        customerName: String(form.get("customerName")),
+        phone: String(form.get("phone")),
+        brand: String(form.get("brand")),
+        model: String(form.get("model")),
+        issue: String(form.get("issue")),
+        notes: String(form.get("notes")),
+        estimate: Number(form.get("estimate")) || 0,
+        status: "Recibido",
+        createdAt: now,
+        updatedAt: now,
+        photoUrls,
+      };
+      const publicData: PublicOrder = { code, customerName: order.customerName.split(" ")[0], brand: order.brand, model: order.model, status: order.status, createdAt: now, updatedAt: now, ownerUid: user.uid };
+      await Promise.all([set(orderRef, order), set(ref(db, `publicOrders/${code}`), publicData)]);
+      formElement.reset();
+      setView("ordenes");
+      notify(`Orden ${code} creada`);
+    } catch {
+      notify("No pudimos guardar. Revisá las reglas de Firebase.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeStatus(order: Order, status: Status) {
+    if (!user || order.id.startsWith("demo")) {
+      notify("Ingresá para modificar órdenes reales");
+      return;
+    }
+    const updatedAt = Date.now();
+    await Promise.all([
+      update(ref(db, `workshops/${user.uid}/orders/${order.id}`), { status, updatedAt }),
+      update(ref(db, `publicOrders/${order.code}`), { status, updatedAt }),
+    ]);
+    notify(`${order.code}: ${status}`);
+  }
+
+  function shareOrder(order: Order) {
+    const url = `${window.location.origin}/?seguimiento=${order.code}`;
+    const message = `Hola ${order.customerName.split(" ")[0]}, podés seguir la reparación de tu ${order.brand} ${order.model} acá: ${url}`;
+    window.open(`https://wa.me/${order.phone.replace(/\D/g, "")}?text=${encodeURIComponent(message)}`, "_blank");
+  }
+
+  if (trackingCode) return <TrackingPage code={trackingCode} order={publicOrder} />;
+
+  if (!authReady) return <div className="loading-screen"><span className="brand-mark">TL</span><p>Preparando tu taller…</p></div>;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <button className="brand" onClick={() => setView("inicio")} aria-label="Ir al inicio"><span className="brand-mark">TL</span><span><strong>TallerListo</strong><small>Gestión de reparaciones</small></span></button>
+        <nav aria-label="Navegación principal">
+          <button className={view === "inicio" ? "active" : ""} onClick={() => setView("inicio")}><span>⌂</span>Resumen</button>
+          <button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes <b>{orders.length}</b></button>
+          <button className={view === "nueva" ? "active" : ""} onClick={() => setView("nueva")}><span>＋</span>Nueva orden</button>
+        </nav>
+        <div className="side-bottom">
+          <div className="plan-card"><span>PRUEBA</span><strong>Plan Profesional</strong><p>Todo habilitado durante 14 días.</p><div><i /></div></div>
+          {user ? <button className="account" onClick={() => signOut(auth)}><span>{user.email?.slice(0, 1).toUpperCase()}</span><span><strong>{user.email?.split("@")[0]}</strong><small>Cerrar sesión</small></span></button> : <button className="account" onClick={() => setView("inicio")}><span>?</span><span><strong>Modo demostración</strong><small>Ingresar al taller</small></span></button>}
+        </div>
+      </aside>
+
+      <main>
+        <header className="topbar"><button className="mobile-brand" onClick={() => setView("inicio")}><span className="brand-mark">TL</span>TallerListo</button><div className="top-actions"><span className="live-dot">●</span><span>{user ? "Sincronizado" : "Datos de ejemplo"}</span><button onClick={() => setView("nueva")}>＋ Nueva orden</button></div></header>
+
+        {view === "inicio" && <Dashboard orders={orders} user={user} onNew={() => setView("nueva")} onOrders={() => setView("ordenes")} onStatus={changeStatus} onShare={shareOrder} authMode={authMode} setAuthMode={setAuthMode} handleAuth={handleAuth} authError={authError} busy={busy} />}
+        {view === "ordenes" && <Orders orders={filtered} query={query} setQuery={setQuery} onStatus={changeStatus} onShare={shareOrder} onNew={() => setView("nueva")} />}
+        {view === "nueva" && <NewOrder onSubmit={createOrder} busy={busy} onCancel={() => setView("ordenes")} />}
+      </main>
+
+      <nav className="mobile-nav" aria-label="Navegación móvil"><button className={view === "inicio" ? "active" : ""} onClick={() => setView("inicio")}><span>⌂</span>Inicio</button><button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes</button><button className="mobile-new" onClick={() => setView("nueva")}><span>＋</span>Nueva</button></nav>
+      {toast && <div className="toast" role="status">✓ {toast}</div>}
+    </div>
+  );
+}
+
+function Dashboard({ orders, user, onNew, onOrders, onStatus, onShare, authMode, setAuthMode, handleAuth, authError, busy }: { orders: Order[]; user: User | null; onNew: () => void; onOrders: () => void; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void; authMode: "login" | "register"; setAuthMode: (m: "login" | "register") => void; handleAuth: (e: FormEvent<HTMLFormElement>) => void; authError: string; busy: boolean }) {
+  const active = orders.filter((o) => !["Entregado", "Listo para retirar"].includes(o.status)).length;
+  const ready = orders.filter((o) => o.status === "Listo para retirar").length;
+  const pending = orders.filter((o) => o.status === "Esperando aprobación").length;
+  return <div className="content">
+    {!user && <section className="welcome-card"><div><span className="eyebrow">MODO DEMOSTRACIÓN</span><h1>Probá el flujo. Después hacelo tuyo.</h1><p>Estás viendo datos de ejemplo. Creá tu cuenta para registrar reparaciones reales y compartir seguimientos.</p></div><form onSubmit={handleAuth}><div className="auth-tabs"><button type="button" className={authMode === "login" ? "selected" : ""} onClick={() => setAuthMode("login")}>Ingresar</button><button type="button" className={authMode === "register" ? "selected" : ""} onClick={() => setAuthMode("register")}>Crear cuenta</button></div><input name="email" type="email" placeholder="tu@taller.com" required aria-label="Correo"/><input name="password" type="password" placeholder="Contraseña" minLength={6} required aria-label="Contraseña"/><button className="primary" disabled={busy}>{busy ? "Un momento…" : authMode === "login" ? "Entrar al taller" : "Crear mi taller"}</button>{authError && <p className="form-error">{authError}</p>}</form></section>}
+    <section className="page-heading"><div><span className="eyebrow">HOY EN EL TALLER</span><h1>{user ? "Buen día. Esto requiere tu atención." : "Así se ve un taller ordenado."}</h1><p>{new Intl.DateTimeFormat("es-AR", { weekday: "long", day: "numeric", month: "long" }).format(new Date())}</p></div><button className="primary large" onClick={onNew}>＋ Recibir un equipo</button></section>
+    <section className="metrics"><article><span className="metric-icon amber">⌁</span><div><small>TRABAJOS ACTIVOS</small><strong>{active}</strong><p><b>+2</b> desde ayer</p></div></article><article><span className="metric-icon green">✓</span><div><small>LISTOS PARA RETIRAR</small><strong>{ready}</strong><p>Para avisar al cliente</p></div></article><article><span className="metric-icon blue">$</span><div><small>ESPERANDO APROBACIÓN</small><strong>{pending}</strong><p>{money(orders.filter((o) => o.status === "Esperando aprobación").reduce((sum, o) => sum + o.estimate, 0))}</p></div></article></section>
+    <section className="panel"><div className="panel-heading"><div><h2>Últimos movimientos</h2><p>Reparaciones que cambiaron recientemente</p></div><button className="text-button" onClick={onOrders}>Ver todas →</button></div><div className="order-list">{orders.slice(0, 4).map((order) => <OrderRow key={order.id} order={order} onStatus={onStatus} onShare={onShare}/>)}</div></section>
+  </div>;
+}
+
+function Orders({ orders, query, setQuery, onStatus, onShare, onNew }: { orders: Order[]; query: string; setQuery: (v: string) => void; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void; onNew: () => void }) {
+  return <div className="content"><section className="page-heading compact"><div><span className="eyebrow">GESTIÓN DIARIA</span><h1>Órdenes de reparación</h1><p>Todo lo que ingresó al taller, en un solo lugar.</p></div><button className="primary large" onClick={onNew}>＋ Nueva orden</button></section><section className="panel"><div className="toolbar"><label className="search">⌕<input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar cliente, equipo o código…"/></label><span>{orders.length} resultados</span></div><div className="order-list">{orders.length ? orders.map((order) => <OrderRow key={order.id} order={order} onStatus={onStatus} onShare={onShare}/>) : <div className="empty"><span>⌕</span><h3>No encontramos órdenes</h3><p>Probá con otro cliente, equipo o código.</p></div>}</div></section></div>;
+}
+
+function OrderRow({ order, onStatus, onShare }: { order: Order; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void }) {
+  return <article className="order-row"><div className="device-thumb">{order.photoUrls?.[0] ? <img src={order.photoUrls[0]} alt="Equipo recibido"/> : <span>{order.brand.slice(0, 1)}</span>}</div><div className="order-main"><div className="order-title"><strong>{order.brand} {order.model}</strong><span>{order.code}</span></div><p>{order.customerName} · {order.issue}</p></div><div className="order-time"><small>ACTUALIZADO</small><span>{relativeDate(order.updatedAt)}</span></div><select value={order.status} onChange={(e) => onStatus(order, e.target.value as Status)} className={`status status-${statuses.indexOf(order.status)}`} aria-label={`Estado de ${order.code}`}>{statuses.map((status) => <option key={status}>{status}</option>)}</select><button className="share" onClick={() => onShare(order)} title="Enviar seguimiento por WhatsApp">↗</button></article>;
+}
+
+function NewOrder({ onSubmit, busy, onCancel }: { onSubmit: (e: FormEvent<HTMLFormElement>) => void; busy: boolean; onCancel: () => void }) {
+  const [photoNames, setPhotoNames] = useState<string[]>([]);
+  return <div className="content narrow"><section className="page-heading compact"><div><span className="eyebrow">NUEVO INGRESO</span><h1>Recibir un equipo</h1><p>Documentá su estado y entregá un seguimiento desde el primer minuto.</p></div></section><form className="intake-form" onSubmit={onSubmit}><section className="form-section"><div className="section-number">01</div><div className="section-content"><h2>Cliente</h2><p>¿A quién pertenece el equipo?</p><div className="form-grid"><label><span>Nombre y apellido *</span><input name="customerName" required placeholder="Ej. Ana Fernández"/></label><label><span>WhatsApp *</span><input name="phone" required inputMode="tel" placeholder="Ej. 11 2345 6789"/></label></div></div></section><section className="form-section"><div className="section-number">02</div><div className="section-content"><h2>Equipo y problema</h2><p>La información que verá el taller.</p><div className="form-grid"><label><span>Marca *</span><input name="brand" required placeholder="Ej. Samsung"/></label><label><span>Modelo *</span><input name="model" required placeholder="Ej. Galaxy A54"/></label><label className="full"><span>Problema informado *</span><textarea name="issue" required placeholder="Contá brevemente qué le sucede…"/></label><label><span>Presupuesto estimado</span><input name="estimate" type="number" min="0" inputMode="numeric" placeholder="$ 0"/></label><label><span>Notas internas</span><input name="notes" placeholder="Golpes, accesorios, PIN…"/></label></div></div></section><section className="form-section"><div className="section-number">03</div><div className="section-content"><h2>Evidencia de ingreso</h2><p>Hasta 4 fotos para evitar discusiones posteriores.</p><label className="photo-drop"><input name="photos" type="file" accept="image/*" capture="environment" multiple onChange={(e) => setPhotoNames(Array.from(e.target.files || []).slice(0, 4).map((f) => f.name))}/><span className="camera">◎</span><strong>{photoNames.length ? `${photoNames.length} foto${photoNames.length > 1 ? "s" : ""} seleccionada${photoNames.length > 1 ? "s" : ""}` : "Sacá fotos o elegilas del dispositivo"}</strong><small>Frente, dorso y daños visibles · JPG o PNG</small></label></div></section><div className="form-actions"><button type="button" className="secondary" onClick={onCancel}>Cancelar</button><button className="primary large" disabled={busy}>{busy ? "Guardando…" : "Crear orden y seguimiento →"}</button></div></form></div>;
+}
+
+function TrackingPage({ code, order }: { code: string; order: PublicOrder | null | undefined }) {
+  const current = order ? statuses.indexOf(order.status) : -1;
+  return <main className="tracking"><header><div className="brand"><span className="brand-mark">TL</span><span><strong>TallerListo</strong><small>Seguimiento de reparación</small></span></div><span className="secure">● Actualización segura</span></header><div className="tracking-content">{order === undefined ? <div className="tracking-card loading-card"><span className="spinner"/><h2>Buscando tu reparación…</h2></div> : order === null ? <div className="tracking-card not-found"><span>?</span><h1>No encontramos esa orden</h1><p>Revisá el código <strong>{code}</strong> o pedile al taller un nuevo enlace.</p><a href="/">Volver al inicio</a></div> : <><section className="tracking-hero"><span className="eyebrow">ORDEN {order.code}</span><h1>Hola, {order.customerName}.</h1><p>Tu <strong>{order.brand} {order.model}</strong> está en buenas manos.</p></section><section className="tracking-card"><div className="current-status"><span className="pulse">✓</span><div><small>ESTADO ACTUAL</small><h2>{order.status}</h2><p>Última actualización {relativeDate(order.updatedAt)}</p></div></div><div className="timeline">{statuses.slice(0, 5).map((status, index) => <div key={status} className={index <= current ? "done" : ""}><span>{index < current ? "✓" : index + 1}</span><p>{status}</p></div>)}</div><div className="tracking-note"><span>i</span><p>El taller te avisará por WhatsApp cuando necesite tu aprobación o el equipo esté listo.</p></div></section></>}</div><footer>Impulsado por <strong>TallerListo</strong> · El seguimiento simple para talleres</footer></main>;
+}

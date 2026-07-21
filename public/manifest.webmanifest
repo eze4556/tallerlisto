@@ -1,0 +1,9 @@
+{
+  "name": "TallerListo",
+  "short_name": "TallerListo",
+  "description": "Gestión simple de reparaciones para talleres",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f4ef",
+  "theme_color": "#1f3d35"
+}
