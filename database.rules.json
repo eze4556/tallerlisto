@@ -9,7 +9,7 @@
     "publicOrders": {
       "$code": {
         ".read": true,
-        ".write": "auth != null && ((!data.exists() && newData.child('ownerUid').val() === auth.uid) || data.child('ownerUid').val() === auth.uid) && newData.hasChildren(['code','customerName','brand','model','status','createdAt','updatedAt','ownerUid'])"
+        ".write": "(auth != null && ((!data.exists() && newData.child('ownerUid').val() === auth.uid) || data.child('ownerUid').val() === auth.uid) && newData.hasChildren(['code','customerName','brand','model','status','createdAt','updatedAt','ownerUid'])) || (data.exists() && newData.numChildren() === data.numChildren() + 1 && data.child('approvalStatus').val() === 'pending' && (newData.child('approvalStatus').val() === 'approved' || newData.child('approvalStatus').val() === 'rejected') && newData.child('approvalAt').isNumber() && newData.child('code').val() === data.child('code').val() && newData.child('customerName').val() === data.child('customerName').val() && newData.child('brand').val() === data.child('brand').val() && newData.child('model').val() === data.child('model').val() && newData.child('status').val() === data.child('status').val() && newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === data.child('updatedAt').val() && newData.child('ownerUid').val() === data.child('ownerUid').val() && newData.child('diagnosis').val() === data.child('diagnosis').val() && newData.child('finalEstimate').val() === data.child('finalEstimate').val())"
       }
     },
     ".read": false,
