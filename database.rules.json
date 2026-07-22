@@ -1,9 +1,15 @@
 {
   "rules": {
     "workshops": {
+      ".read": "auth != null && auth.token.email === 'aitormascapo@gmail.com'",
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && auth.uid === $uid"
+        "profile": {
+          ".write": "auth != null && (auth.uid === $uid || auth.token.email === 'aitormascapo@gmail.com')"
+        },
+        "orders": {
+          ".write": "auth != null && auth.uid === $uid"
+        }
       }
     },
     "publicOrders": {

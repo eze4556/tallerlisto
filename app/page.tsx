@@ -28,10 +28,11 @@ const app = getApps()[0] ?? initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getDatabase(app);
 const storage = getStorage(app);
+const ADMIN_EMAIL = "aitormascapo@gmail.com";
 
 const statuses = ["Recibido", "Diagnosticando", "Esperando aprobación", "En reparación", "Listo para retirar", "Entregado"] as const;
 type Status = (typeof statuses)[number];
-type View = "inicio" | "ordenes" | "nueva" | "detalle" | "ajustes";
+type View = "inicio" | "ordenes" | "nueva" | "detalle" | "ajustes" | "admin";
 
 type HistoryEvent = { label: string; at: number };
 
@@ -72,7 +73,10 @@ type WorkshopProfile = {
   currency?: "ARS" | "USD";
   warrantyText?: string;
   receiptFooter?: string;
+  updatedAt?: number;
 };
+
+type AdminWorkshop = { uid: string; profile: WorkshopProfile; orderCount: number; lastActivity: number };
 
 const demoOrders: Order[] = [
   { id: "demo-1", code: "TL-4821", customerName: "Martín Acosta", phone: "11 5555 0182", brand: "Samsung", model: "Galaxy A54", issue: "No enciende después de una caída", notes: "Tiene marca previa en esquina inferior.", status: "Diagnosticando", estimate: 0, createdAt: Date.now() - 7200000, updatedAt: Date.now() - 1800000 },
@@ -110,6 +114,7 @@ export default function Home() {
   const [locationReady, setLocationReady] = useState(false);
   const [showLanding, setShowLanding] = useState(false);
   const [profile, setProfile] = useState<WorkshopProfile | null | undefined>(undefined);
+  const [adminWorkshops, setAdminWorkshops] = useState<AdminWorkshop[]>([]);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = (message: string) => {
@@ -142,6 +147,22 @@ export default function Home() {
     }
     return onValue(ref(db, `workshops/${user.uid}/profile`), (snapshot) => {
       setProfile(snapshot.exists() ? snapshot.val() : null);
+    });
+  }, [user]);
+
+  useEffect(() => {
+    if (user?.email?.toLowerCase() !== ADMIN_EMAIL) {
+      setAdminWorkshops([]);
+      return;
+    }
+    return onValue(ref(db, "workshops"), (snapshot) => {
+      const data = snapshot.val() as Record<string, { profile?: WorkshopProfile; orders?: Record<string, Omit<Order, "id">> }> | null;
+      const next = data ? Object.entries(data).flatMap(([uid, workshop]) => {
+        if (!workshop.profile) return [];
+        const orderValues = Object.values(workshop.orders || {});
+        return [{ uid, profile: workshop.profile, orderCount: orderValues.length, lastActivity: Math.max(workshop.profile.updatedAt || workshop.profile.createdAt, ...orderValues.map((order) => order.updatedAt || order.createdAt)) }];
+      }).sort((a, b) => b.lastActivity - a.lastActivity) : [];
+      setAdminWorkshops(next);
     });
   }, [user]);
 
@@ -356,6 +377,18 @@ export default function Home() {
     }
   }
 
+  async function adminUpdatePlan(workshop: AdminWorkshop, action: "activate" | "extend" | "pause") {
+    if (user?.email?.toLowerCase() !== ADMIN_EMAIL) return;
+    const now = Date.now();
+    const values = action === "activate" ? { plan: "active", updatedAt: now } : action === "pause" ? { plan: "paused", updatedAt: now } : { plan: "trial", trialEndsAt: Math.max(now, workshop.profile.trialEndsAt || now) + 14 * 86400000, updatedAt: now };
+    try {
+      await update(ref(db, `workshops/${workshop.uid}/profile`), values);
+      notify(action === "activate" ? `${workshop.profile.name}: plan activado` : action === "pause" ? `${workshop.profile.name}: cuenta pausada` : `${workshop.profile.name}: prueba extendida`);
+    } catch {
+      notify("Firebase rechazó el cambio. Publicá las nuevas reglas de administrador.");
+    }
+  }
+
   function shareOrder(order: Order) {
     const url = `${window.location.origin}/?seguimiento=${order.code}`;
     const message = `Hola ${order.customerName.split(" ")[0]}, podés seguir la reparación de tu ${order.brand} ${order.model} acá: ${url}`;
@@ -373,6 +406,7 @@ export default function Home() {
   if (user && profile === null) return <Onboarding user={user} busy={busy} onSubmit={saveProfile} />;
 
   const trialDays = profile ? Math.max(0, Math.ceil((profile.trialEndsAt - Date.now()) / 86400000)) : 14;
+  const isAdmin = user?.email?.toLowerCase() === ADMIN_EMAIL;
 
   return (
     <div className="app-shell">
@@ -383,6 +417,7 @@ export default function Home() {
           <button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes <b>{orders.length}</b></button>
           <button className={view === "nueva" ? "active" : ""} onClick={() => setView("nueva")}><span>＋</span>Nueva orden</button>
           {user && <button className={view === "ajustes" ? "active" : ""} onClick={() => setView("ajustes")}><span>⚙</span>Configuración</button>}
+          {isAdmin && <button className={view === "admin" ? "active admin-link" : "admin-link"} onClick={() => setView("admin")}><span>◆</span>Administración</button>}
         </nav>
         <div className="side-bottom">
           <div className={`plan-card ${trialDays === 0 ? "expired" : ""}`}><span>{profile?.plan === "active" ? "ACTIVO" : "PRUEBA"}</span><strong>Plan Profesional</strong><p>{profile?.plan === "active" ? "Suscripción activa." : trialDays > 0 ? `${trialDays} días restantes de prueba.` : "La prueba ha finalizado."}</p><div><i style={{ width: `${Math.min(100, Math.max(4, trialDays / 14 * 100))}%` }} /></div></div>
@@ -398,6 +433,7 @@ export default function Home() {
         {view === "nueva" && <NewOrder onSubmit={createOrder} busy={busy} onCancel={() => setView("ordenes")} />}
         {view === "detalle" && selectedOrderId && <OrderDetail order={orders.find((order) => order.id === selectedOrderId)} busy={busy} onBack={() => setView("ordenes")} onSave={saveOrderDetails} onStatus={changeStatus} onShare={shareOrder} onArchive={archiveOrder} />}
         {view === "ajustes" && user && profile && <Settings profile={profile} user={user} trialDays={trialDays} busy={busy} onSubmit={updateProfile} />}
+        {view === "admin" && isAdmin && <AdminPanel workshops={adminWorkshops} onPlan={adminUpdatePlan} />}
       </main>
 
       <nav className="mobile-nav" aria-label="Navegación móvil"><button className={view === "inicio" ? "active" : ""} onClick={() => setView("inicio")}><span>⌂</span>Inicio</button><button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes</button><button className="mobile-new" onClick={() => setView("nueva")}><span>＋</span>Nueva</button></nav>
@@ -437,6 +473,20 @@ function Onboarding({ user, busy, onSubmit }: { user: User; busy: boolean; onSub
 function Settings({ profile, user, trialDays, busy, onSubmit }: { profile: WorkshopProfile; user: User; trialDays: number; busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
   const [logoName, setLogoName] = useState("");
   return <div className="content settings-content"><section className="page-heading compact"><div><span className="eyebrow">TU CUENTA</span><h1>Configuración del taller</h1><p>Datos visibles en órdenes, seguimientos y comprobantes.</p></div></section><div className="settings-layout"><form className="settings-form" onSubmit={onSubmit}><section className="detail-card"><div className="detail-card-title"><span>01</span><div><h2>Identidad del taller</h2><p>Cómo te reconocen tus clientes.</p></div></div><div className="settings-identity"><label className="settings-logo"><input name="logo" type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setLogoName(e.target.files?.[0]?.name || "")}/>{profile.logoUrl ? <img src={profile.logoUrl} alt="Logo actual"/> : <span>{profile.name.slice(0, 1).toUpperCase()}</span>}<small>{logoName || "Cambiar logo"}</small></label><div className="form-grid"><label><span>Nombre del taller</span><input name="name" defaultValue={profile.name} required/></label><label><span>WhatsApp</span><input name="whatsapp" defaultValue={profile.whatsapp} required/></label><label className="full"><span>Dirección</span><input name="address" defaultValue={profile.address}/></label></div></div></section><section className="detail-card"><div className="detail-card-title"><span>02</span><div><h2>Documentos y moneda</h2><p>Textos que acompañarán tus comprobantes.</p></div></div><div className="form-grid"><label><span>Moneda principal</span><select name="currency" defaultValue={profile.currency || "ARS"}><option value="ARS">Pesos argentinos (ARS)</option><option value="USD">Dólares estadounidenses (USD)</option></select></label><label className="full"><span>Texto de garantía</span><textarea name="warrantyText" defaultValue={profile.warrantyText || "Garantía de 30 días únicamente sobre la reparación realizada."}/></label><label className="full"><span>Pie del comprobante</span><textarea name="receiptFooter" defaultValue={profile.receiptFooter || "Gracias por confiar en nuestro taller."}/></label></div></section><div className="settings-save"><span>Los cambios se aplicarán a las próximas comunicaciones.</span><button className="primary large" disabled={busy}>{busy ? "Guardando…" : "Guardar configuración"}</button></div></form><aside className="settings-aside"><section className="subscription-card"><span className="eyebrow">PLAN PROFESIONAL</span><strong>{profile.plan === "active" ? "Suscripción activa" : trialDays > 0 ? `${trialDays} días de prueba` : "Prueba finalizada"}</strong><p>{profile.plan === "active" ? "Tu cuenta tiene todas las funciones habilitadas." : trialDays > 0 ? "Podés usar todas las funciones durante este período." : "Todavía no bloqueamos tu cuenta piloto."}</p><div><i style={{ width: `${Math.min(100, Math.max(4, trialDays / 14 * 100))}%` }}/></div></section><section className="account-card"><span>CUENTA PROPIETARIA</span><strong>{user.email}</strong><p>Creada el {new Intl.DateTimeFormat("es-AR", { day: "numeric", month: "long", year: "numeric" }).format(profile.createdAt)}</p><button onClick={() => signOut(auth)}>Cerrar sesión</button></section><section className="settings-note"><span>i</span><p>Por ahora el vencimiento es informativo. Activaremos el bloqueo cuando exista el panel administrativo y un método de cobro.</p></section></aside></div></div>;
+}
+
+function AdminPanel({ workshops, onPlan }: { workshops: AdminWorkshop[]; onPlan: (workshop: AdminWorkshop, action: "activate" | "extend" | "pause") => void }) {
+  const [filter, setFilter] = useState("");
+  const now = Date.now();
+  const visible = workshops.filter((workshop) => `${workshop.profile.name} ${workshop.profile.ownerEmail}`.toLowerCase().includes(filter.toLowerCase()));
+  const active = workshops.filter((workshop) => workshop.profile.plan === "active").length;
+  const trials = workshops.filter((workshop) => workshop.profile.plan === "trial" && workshop.profile.trialEndsAt > now).length;
+  const expired = workshops.filter((workshop) => workshop.profile.plan !== "active" && workshop.profile.trialEndsAt <= now).length;
+  const totalOrders = workshops.reduce((sum, workshop) => sum + workshop.orderCount, 0);
+  return <div className="content admin-content"><section className="admin-heading"><div><span className="eyebrow">CONTROL CENTRAL</span><h1>Administración</h1><p>Estado comercial y actividad de todos los talleres.</p></div><span className="admin-identity">◆ {ADMIN_EMAIL}</span></section><section className="admin-metrics"><article><span>TALLERES</span><strong>{workshops.length}</strong><p>{active} con plan activo</p></article><article><span>PRUEBAS ACTIVAS</span><strong>{trials}</strong><p>{expired} vencidas</p></article><article><span>ÓRDENES TOTALES</span><strong>{totalOrders}</strong><p>En toda la plataforma</p></article><article><span>ACTIVOS 7 DÍAS</span><strong>{workshops.filter((workshop) => now - workshop.lastActivity < 7 * 86400000).length}</strong><p>Con actividad reciente</p></article></section><section className="admin-table-card"><div className="admin-toolbar"><div><h2>Talleres registrados</h2><p>Gestioná pruebas y planes manualmente.</p></div><label className="search">⌕<input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Buscar taller o correo…"/></label></div><div className="admin-table"><div className="admin-row admin-table-head"><span>TALLER</span><span>ACTIVIDAD</span><span>ÓRDENES</span><span>PLAN</span><span>ACCIONES</span></div>{visible.map((workshop) => {
+    const days = Math.max(0, Math.ceil((workshop.profile.trialEndsAt - now) / 86400000));
+    return <article className="admin-row" key={workshop.uid}><div className="admin-workshop"><span>{workshop.profile.logoUrl ? <img src={workshop.profile.logoUrl} alt=""/> : workshop.profile.name.slice(0, 1).toUpperCase()}</span><div><strong>{workshop.profile.name}</strong><small>{workshop.profile.ownerEmail}</small></div></div><div className="admin-activity"><strong>{relativeDate(workshop.lastActivity)}</strong><small>Último movimiento</small></div><strong className="admin-orders">{workshop.orderCount}</strong><div><span className={`plan-badge plan-${workshop.profile.plan}`}>{workshop.profile.plan === "active" ? "Activo" : workshop.profile.plan === "paused" ? "Pausado" : days > 0 ? `Prueba · ${days}d` : "Vencido"}</span></div><div className="admin-actions"><button onClick={() => onPlan(workshop, "extend")}>+14 días</button>{workshop.profile.plan === "active" ? <button className="danger" onClick={() => onPlan(workshop, "pause")}>Pausar</button> : <button className="activate" onClick={() => onPlan(workshop, "activate")}>Activar</button>}</div></article>;
+  })}{!visible.length && <div className="empty"><span>⌕</span><h3>No hay talleres para mostrar</h3><p>Los nuevos registros aparecerán automáticamente.</p></div>}</div></section><section className="admin-safety"><span>⌾</span><p><strong>Acceso protegido por Firebase.</strong> Ocultar el botón no es la medida de seguridad: las reglas validan este correo antes de permitir leer o modificar otros talleres.</p></section></div>;
 }
 
 function Dashboard({ orders, user, onNew, onOrders, onStatus, onShare, onOpen, authMode, setAuthMode, handleAuth, authError, busy }: { orders: Order[]; user: User | null; onNew: () => void; onOrders: () => void; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void; onOpen: (o: Order) => void; authMode: "login" | "register"; setAuthMode: (m: "login" | "register") => void; handleAuth: (e: FormEvent<HTMLFormElement>) => void; authError: string; busy: boolean }) {
