@@ -31,7 +31,7 @@ const storage = getStorage(app);
 
 const statuses = ["Recibido", "Diagnosticando", "Esperando aprobación", "En reparación", "Listo para retirar", "Entregado"] as const;
 type Status = (typeof statuses)[number];
-type View = "inicio" | "ordenes" | "nueva" | "detalle";
+type View = "inicio" | "ordenes" | "nueva" | "detalle" | "ajustes";
 
 type HistoryEvent = { label: string; at: number };
 
@@ -69,6 +69,9 @@ type WorkshopProfile = {
   plan: "trial" | "active" | "paused";
   createdAt: number;
   trialEndsAt: number;
+  currency?: "ARS" | "USD";
+  warrantyText?: string;
+  receiptFooter?: string;
 };
 
 const demoOrders: Order[] = [
@@ -315,11 +318,39 @@ export default function Home() {
         plan: "trial",
         createdAt: now,
         trialEndsAt: now + 14 * 24 * 60 * 60 * 1000,
+        currency: "ARS",
+        warrantyText: "Garantía de 30 días únicamente sobre la reparación realizada.",
+        receiptFooter: "Gracias por confiar en nuestro taller.",
       };
       await set(ref(db, `workshops/${user.uid}/profile`), nextProfile);
       notify("Tu taller quedó configurado");
     } catch {
       notify("No pudimos guardar el perfil. Revisá Storage e intentá de nuevo.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function updateProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!user || !profile) return;
+    setBusy(true);
+    const form = new FormData(event.currentTarget);
+    try {
+      const logo = form.get("logo");
+      let logoUrl = profile.logoUrl || "";
+      if (logo instanceof File && logo.size > 0) {
+        const logoRef = storageRef(storage, `workshops/${user.uid}/profile/logo-${Date.now()}-${logo.name}`);
+        await uploadBytes(logoRef, logo);
+        logoUrl = await getDownloadURL(logoRef);
+      }
+      await update(ref(db, `workshops/${user.uid}/profile`), {
+        name: String(form.get("name")), whatsapp: String(form.get("whatsapp")), address: String(form.get("address")), logoUrl,
+        currency: String(form.get("currency")) as "ARS" | "USD", warrantyText: String(form.get("warrantyText")), receiptFooter: String(form.get("receiptFooter")), updatedAt: Date.now(),
+      });
+      notify("Configuración guardada");
+    } catch {
+      notify("No pudimos guardar la configuración");
     } finally {
       setBusy(false);
     }
@@ -341,6 +372,8 @@ export default function Home() {
 
   if (user && profile === null) return <Onboarding user={user} busy={busy} onSubmit={saveProfile} />;
 
+  const trialDays = profile ? Math.max(0, Math.ceil((profile.trialEndsAt - Date.now()) / 86400000)) : 14;
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -349,9 +382,10 @@ export default function Home() {
           <button className={view === "inicio" ? "active" : ""} onClick={() => setView("inicio")}><span>⌂</span>Resumen</button>
           <button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes <b>{orders.length}</b></button>
           <button className={view === "nueva" ? "active" : ""} onClick={() => setView("nueva")}><span>＋</span>Nueva orden</button>
+          {user && <button className={view === "ajustes" ? "active" : ""} onClick={() => setView("ajustes")}><span>⚙</span>Configuración</button>}
         </nav>
         <div className="side-bottom">
-          <div className="plan-card"><span>PRUEBA</span><strong>Plan Profesional</strong><p>Todo habilitado durante 14 días.</p><div><i /></div></div>
+          <div className={`plan-card ${trialDays === 0 ? "expired" : ""}`}><span>{profile?.plan === "active" ? "ACTIVO" : "PRUEBA"}</span><strong>Plan Profesional</strong><p>{profile?.plan === "active" ? "Suscripción activa." : trialDays > 0 ? `${trialDays} días restantes de prueba.` : "La prueba ha finalizado."}</p><div><i style={{ width: `${Math.min(100, Math.max(4, trialDays / 14 * 100))}%` }} /></div></div>
           {user ? <button className="account" onClick={() => signOut(auth)}><span>{profile?.logoUrl ? <img src={profile.logoUrl} alt=""/> : profile?.name.slice(0, 1).toUpperCase()}</span><span><strong>{profile?.name || user.email?.split("@")[0]}</strong><small>Cerrar sesión</small></span></button> : <button className="account" onClick={() => setView("inicio")}><span>?</span><span><strong>Modo demostración</strong><small>Ingresar al taller</small></span></button>}
         </div>
       </aside>
@@ -363,6 +397,7 @@ export default function Home() {
         {view === "ordenes" && <Orders orders={filtered} query={query} setQuery={setQuery} onStatus={changeStatus} onShare={shareOrder} onOpen={openOrder} onNew={() => setView("nueva")} />}
         {view === "nueva" && <NewOrder onSubmit={createOrder} busy={busy} onCancel={() => setView("ordenes")} />}
         {view === "detalle" && selectedOrderId && <OrderDetail order={orders.find((order) => order.id === selectedOrderId)} busy={busy} onBack={() => setView("ordenes")} onSave={saveOrderDetails} onStatus={changeStatus} onShare={shareOrder} onArchive={archiveOrder} />}
+        {view === "ajustes" && user && profile && <Settings profile={profile} user={user} trialDays={trialDays} busy={busy} onSubmit={updateProfile} />}
       </main>
 
       <nav className="mobile-nav" aria-label="Navegación móvil"><button className={view === "inicio" ? "active" : ""} onClick={() => setView("inicio")}><span>⌂</span>Inicio</button><button className={view === "ordenes" ? "active" : ""} onClick={() => setView("ordenes")}><span>▤</span>Órdenes</button><button className="mobile-new" onClick={() => setView("nueva")}><span>＋</span>Nueva</button></nav>
@@ -397,6 +432,11 @@ function LandingPage() {
 function Onboarding({ user, busy, onSubmit }: { user: User; busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
   const [logoName, setLogoName] = useState("");
   return <main className="onboarding"><header><a className="landing-brand" href="/"><span className="brand-mark">TL</span><span>TallerListo</span></a><button onClick={() => signOut(auth)}>Salir</button></header><div className="onboarding-layout"><section className="onboarding-copy"><span className="landing-kicker"><i/> ÚLTIMO PASO</span><h1>Hagamos que se sienta como <em>tu taller.</em></h1><p>Estos datos identifican tus órdenes y preparan la experiencia que verán tus clientes.</p><div className="trial-note"><span>14</span><p><strong>días de prueba incluidos</strong><br/>Todas las funciones, sin tarjeta.</p></div></section><form className="onboarding-form" onSubmit={onSubmit}><div className="form-progress"><span>PASO 1 DE 1</span><i/></div><h2>Configurá tu taller</h2><p>Podrás cambiar estos datos más adelante.</p><label><span>Nombre del taller *</span><input name="name" required autoFocus placeholder="Ej. Central Phone"/></label><label><span>WhatsApp del taller *</span><input name="whatsapp" required inputMode="tel" placeholder="Ej. 11 2345 6789"/></label><label><span>Dirección</span><input name="address" placeholder="Ej. Av. Rivadavia 1234, CABA"/></label><label className="logo-field"><span>Logo <small>opcional</small></span><input name="logo" type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setLogoName(e.target.files?.[0]?.name || "")}/><div><b>{logoName ? "✓" : "+"}</b><span><strong>{logoName || "Subí el logo del taller"}</strong><small>PNG, JPG o WEBP</small></span></div></label><div className="account-email"><span>Cuenta propietaria</span><strong>{user.email}</strong></div><button className="landing-primary" disabled={busy}>{busy ? "Preparando tu taller…" : "Entrar a mi taller →"}</button><small className="legal-note">Al continuar aceptás usar TallerListo para la gestión legítima de tu negocio.</small></form></div></main>;
+}
+
+function Settings({ profile, user, trialDays, busy, onSubmit }: { profile: WorkshopProfile; user: User; trialDays: number; busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+  const [logoName, setLogoName] = useState("");
+  return <div className="content settings-content"><section className="page-heading compact"><div><span className="eyebrow">TU CUENTA</span><h1>Configuración del taller</h1><p>Datos visibles en órdenes, seguimientos y comprobantes.</p></div></section><div className="settings-layout"><form className="settings-form" onSubmit={onSubmit}><section className="detail-card"><div className="detail-card-title"><span>01</span><div><h2>Identidad del taller</h2><p>Cómo te reconocen tus clientes.</p></div></div><div className="settings-identity"><label className="settings-logo"><input name="logo" type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => setLogoName(e.target.files?.[0]?.name || "")}/>{profile.logoUrl ? <img src={profile.logoUrl} alt="Logo actual"/> : <span>{profile.name.slice(0, 1).toUpperCase()}</span>}<small>{logoName || "Cambiar logo"}</small></label><div className="form-grid"><label><span>Nombre del taller</span><input name="name" defaultValue={profile.name} required/></label><label><span>WhatsApp</span><input name="whatsapp" defaultValue={profile.whatsapp} required/></label><label className="full"><span>Dirección</span><input name="address" defaultValue={profile.address}/></label></div></div></section><section className="detail-card"><div className="detail-card-title"><span>02</span><div><h2>Documentos y moneda</h2><p>Textos que acompañarán tus comprobantes.</p></div></div><div className="form-grid"><label><span>Moneda principal</span><select name="currency" defaultValue={profile.currency || "ARS"}><option value="ARS">Pesos argentinos (ARS)</option><option value="USD">Dólares estadounidenses (USD)</option></select></label><label className="full"><span>Texto de garantía</span><textarea name="warrantyText" defaultValue={profile.warrantyText || "Garantía de 30 días únicamente sobre la reparación realizada."}/></label><label className="full"><span>Pie del comprobante</span><textarea name="receiptFooter" defaultValue={profile.receiptFooter || "Gracias por confiar en nuestro taller."}/></label></div></section><div className="settings-save"><span>Los cambios se aplicarán a las próximas comunicaciones.</span><button className="primary large" disabled={busy}>{busy ? "Guardando…" : "Guardar configuración"}</button></div></form><aside className="settings-aside"><section className="subscription-card"><span className="eyebrow">PLAN PROFESIONAL</span><strong>{profile.plan === "active" ? "Suscripción activa" : trialDays > 0 ? `${trialDays} días de prueba` : "Prueba finalizada"}</strong><p>{profile.plan === "active" ? "Tu cuenta tiene todas las funciones habilitadas." : trialDays > 0 ? "Podés usar todas las funciones durante este período." : "Todavía no bloqueamos tu cuenta piloto."}</p><div><i style={{ width: `${Math.min(100, Math.max(4, trialDays / 14 * 100))}%` }}/></div></section><section className="account-card"><span>CUENTA PROPIETARIA</span><strong>{user.email}</strong><p>Creada el {new Intl.DateTimeFormat("es-AR", { day: "numeric", month: "long", year: "numeric" }).format(profile.createdAt)}</p><button onClick={() => signOut(auth)}>Cerrar sesión</button></section><section className="settings-note"><span>i</span><p>Por ahora el vencimiento es informativo. Activaremos el bloqueo cuando exista el panel administrativo y un método de cobro.</p></section></aside></div></div>;
 }
 
 function Dashboard({ orders, user, onNew, onOrders, onStatus, onShare, onOpen, authMode, setAuthMode, handleAuth, authError, busy }: { orders: Order[]; user: User | null; onNew: () => void; onOrders: () => void; onStatus: (o: Order, s: Status) => void; onShare: (o: Order) => void; onOpen: (o: Order) => void; authMode: "login" | "register"; setAuthMode: (m: "login" | "register") => void; handleAuth: (e: FormEvent<HTMLFormElement>) => void; authError: string; busy: boolean }) {
